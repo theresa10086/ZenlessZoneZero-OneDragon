@@ -1,11 +1,12 @@
 import os
 import urllib.parse
+from dataclasses import dataclass
 from enum import Enum
 
 from one_dragon.base.config.config_item import ConfigItem
 from one_dragon.base.config.yaml_config import YamlConfig
 from one_dragon.envs.repo_config import RepoConfig
-from one_dragon.utils import os_utils
+from one_dragon.utils import i18_utils, os_utils
 
 DEFAULT_ENV_PATH = os_utils.get_path_under_work_dir('.install')
 DEFAULT_UV_DIR_PATH = os.path.join(DEFAULT_ENV_PATH, 'uv')  # 默认的uv文件夹路径
@@ -16,6 +17,20 @@ DEFAULT_VENV_DIR_PATH = os_utils.get_path_under_work_dir('.venv')  # 默认的�
 DEFAULT_VENV_PYTHON_PATH = os.path.join(DEFAULT_VENV_DIR_PATH, 'Scripts', 'python.exe')  # 默认的虚拟环境中python.exe的路径
 
 GH_PROXY_URL = 'https://ghfast.top'  # 免费代理的路径
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceDownloadSettings:
+    """「资源」页下载设置翻译出的下载参数，下载队列与不经队列的下载共用。"""
+
+    source_order: list[str]
+    """候选源ID顺序。"""
+    proxy_url: str | None
+    """个人代理地址，未启用时为 None。"""
+    ghproxy_url: str | None
+    """GitHub 代理站点前缀，未启用时为 None；只对 github 源生效，索引与封面这类域名代理不了的场景不要传。"""
+    fallback_on_slow: bool
+    """是否在候选源持续低速时尝试下一个源。"""
 
 
 class ProxyTypeEnum(Enum):
@@ -34,9 +49,9 @@ class GitRemoteEnum(Enum):
 class ScreenshotMethodEnum(Enum):
 
     AUTO = ConfigItem('自动', 'auto')
-    PRINT_WINDOW = ConfigItem('Print Window', 'print_window')
-    BITBLT = ConfigItem('BitBlt', 'bitblt')
-    PIL = ConfigItem('PIL', 'pil')
+    PRINT_WINDOW = ConfigItem('Print Window', 'print_window', tag='后台')
+    BITBLT = ConfigItem('BitBlt', 'bitblt', tag='前台')
+    PIL = ConfigItem('PIL', 'pil', tag='前台')
 
 
 class EnvConfig(YamlConfig):
@@ -145,6 +160,126 @@ class EnvConfig(YamlConfig):
         self.update('last_repository_url', new_value)
 
     @property
+    def resource_source(self) -> str:
+        """资源release下载源选择 自动模式按 上次成功源>语言推荐>其余源 的顺序尝试。"""
+        value = self.get('resource_source', RepoConfig.AUTO_RESOURCE_SOURCE_VALUE)
+        return value if isinstance(value, str) and value else RepoConfig.AUTO_RESOURCE_SOURCE_VALUE
+
+    @resource_source.setter
+    def resource_source(self, new_value: str) -> None:
+        """更新资源release下载源选择。"""
+        self.update('resource_source', new_value)
+
+    @property
+    def last_resource_source(self) -> str:
+        """最近一次资源下载成功使用的源 ID。"""
+        return self.get('last_resource_source', '')
+
+    @last_resource_source.setter
+    def last_resource_source(self, new_value: str) -> None:
+        """记录最近一次资源下载成功使用的源 ID。"""
+        self.update('last_resource_source', new_value)
+
+    def get_resource_source_order(self) -> list[str]:
+        """获取资源下载的候选源顺序 用户指定>上次成功>语言推荐>其余。"""
+        return self.repo_config.get_resource_source_candidates(
+            user_choice=self.resource_source,
+            last_success=self.last_resource_source,
+            language=i18_utils.get_default_lang(),
+        )
+
+    def get_resource_download_settings(self) -> ResourceDownloadSettings:
+        """把「资源」页的下载源与代理设置翻译成下载参数。
+
+        不含成功/失败回调：它们会改写「上次成功源」，只有下载队列需要，由队列自己补。
+        """
+        return ResourceDownloadSettings(
+            source_order=self.get_resource_source_order(),
+            proxy_url=self.personal_proxy if self.is_personal_proxy else None,
+            ghproxy_url=self.gh_proxy_url if self.is_gh_proxy else None,
+            fallback_on_slow=self.is_resource_source_auto,
+        )
+
+    def mark_resource_source_success(self, source_id: str) -> None:
+        """记录本次资源下载成功使用的源；不在已配置源里的地址不记，免得污染自动选源。"""
+        if self.repo_config.get_resource_source(source_id) is None:
+            return
+        self.last_resource_source = source_id
+
+    @property
+    def is_resource_source_auto(self) -> bool:
+        """是否由下载器自动选择资源源。"""
+        return self.resource_source == RepoConfig.AUTO_RESOURCE_SOURCE_VALUE
+
+    def mark_resource_source_failure(self, source_id: str) -> None:
+        """自动模式下使已经失效的上次成功源不再保持首选。"""
+        if (
+            self.is_resource_source_auto
+            and self.last_resource_source == source_id
+        ):
+            self.last_resource_source = ''
+
+    def get_recommended_resource_source(self) -> str | None:
+        """获取按当前语言推荐的资源下载源 ID。"""
+        return self.repo_config.get_recommended_resource_source(i18_utils.get_default_lang())
+
+    @property
+    def resource_download_no_confirm(self) -> bool:
+        """自动下载资源前是否不再弹窗确认。"""
+        return self.get('resource_download_no_confirm', False)
+
+    @resource_download_no_confirm.setter
+    def resource_download_no_confirm(self, new_value: bool) -> None:
+        self.update('resource_download_no_confirm', new_value)
+
+    @property
+    def plugin_update_notify(self) -> bool:
+        """启动时是否在统一弹窗里提示插件更新。"""
+        return self.get('plugin_update_notify', True)
+
+    @plugin_update_notify.setter
+    def plugin_update_notify(self, new_value: bool) -> None:
+        """设置启动时是否提示插件更新。
+
+        Args:
+            new_value: True 表示在统一弹窗里提示插件更新，False 表示不提示。
+        """
+        self.update('plugin_update_notify', new_value)
+
+    @property
+    def plugin_use_dev_ids(self) -> list[str]:
+        """同 ID 下选择加载开发版（plugins/.dev）的插件 ID 列表。
+
+        不在列表里的插件，开发版与商店版并存时加载商店版。
+        """
+        value = self.get('plugin_use_dev_ids', [])
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, str)]
+
+    def is_plugin_use_dev(self, app_id: str) -> bool:
+        """插件在开发版与商店版并存时是否选择开发版。
+
+        Args:
+            app_id: 插件 ID。
+
+        Returns:
+            True 表示加载开发版，False 表示加载商店版。
+        """
+        return app_id.casefold() in {item.casefold() for item in self.plugin_use_dev_ids}
+
+    def set_plugin_use_dev(self, app_id: str, use_dev: bool) -> None:
+        """设置插件在开发版与商店版并存时加载哪一份。
+
+        Args:
+            app_id: 插件 ID。
+            use_dev: True 加载开发版，False 加载商店版。
+        """
+        key = app_id.casefold()
+        others = [item for item in self.plugin_use_dev_ids if item.casefold() != key]
+        self.update('plugin_use_dev_ids', [*others, app_id] if use_dev else others)
+
+    @property
     def force_update(self) -> bool:
         """
         代码是否强制更新 会直接丢弃现有的改动
@@ -171,22 +306,6 @@ class EnvConfig(YamlConfig):
     @auto_update_code.setter
     def auto_update_code(self, new_value: bool) -> None:
         self.update('auto_update_code', new_value)
-
-    @property
-    def cpython_source(self) -> str:
-        """
-        cpython-build-standalone 源
-        :return:
-        """
-        return self.get('cpython_source', self.repo_config.get_source_default('cpython_source'))
-
-    @cpython_source.setter
-    def cpython_source(self, new_value: str) -> None:
-        """
-        cpython-build-standalone 源
-        :return:
-        """
-        self.update('cpython_source', new_value)
 
     @property
     def pip_source(self) -> str:
@@ -329,6 +448,16 @@ class EnvConfig(YamlConfig):
         :return:
         """
         self.update('is_debug', new_value)
+
+    @property
+    def developer_mode(self) -> bool:
+        """是否显示开发者和实验功能入口。"""
+        return self.get('developer_mode', False)
+
+    @developer_mode.setter
+    def developer_mode(self, new_value: bool) -> None:
+        """更新开发者模式可见性配置。"""
+        self.update('developer_mode', new_value)
 
     @property
     def copy_screenshot(self) -> bool:
